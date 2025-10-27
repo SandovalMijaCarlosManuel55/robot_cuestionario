@@ -1,0 +1,1969 @@
+from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, g
+from controllers import user_controller, quiz_controller
+from werkzeug.security import check_password_hash
+from werkzeug.exceptions import HTTPException
+from flask_mail import Mail, Message
+import random
+from datetime import datetime, timezone
+import bd
+import logging
+import os
+import re
+from pathlib import Path  # ✅ agregado para rutas absolutas seguras
+import json
+import traceback
+from collections import defaultdict
+
+
+app = Flask(__name__, static_folder='static', template_folder='templates')
+app.secret_key = 'dev-secret-change-me'
+jugadores_en_sesion = defaultdict(list)
+respuestas_en_pregunta = defaultdict(set)
+# Quiénes ya respondieron la pregunta actual (por pin)
+respuestas_en_pregunta = defaultdict(set)   # pin -> set(user_id)
+
+# Tiempo de inicio de la pregunta actual por PIN
+tiempo_inicio_pregunta = {}                 # pin -> datetime.datetime
+
+# Tiempo límite actual por PIN (copiado de la pregunta al render)
+tiempo_limite_pregunta = {}       
+# === Config generales (MODIFICADO: usar rutas absolutas y crear carpeta en carga) ===
+BASE_DIR = Path(__file__).resolve().parent               # /home/usuario/mysite
+STATIC_DIR = BASE_DIR / "static"
+UPLOAD_DIR = STATIC_DIR / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)            # crea si no existe (funciona en WSGI)
+
+app.config['UPLOAD_FOLDER'] = str(UPLOAD_DIR)            # ruta ABSOLUTA para guardar archivos
+
+# === Config de correo (Gmail SMTP) ===
+# Sugerencia: usar variables de entorno para no exponer credenciales en código
+app.config['MAIL_SERVER'] = 'smtp.gmail.com'
+app.config['MAIL_PORT'] = 587
+app.config['MAIL_USE_TLS'] = True
+app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME', 'valentinoandca@gmail.com')
+app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD', 'gcdl wgwf lego lmin')  # contraseña de aplicación
+mail = Mail(app)
+
+# Configuración básica de logging para registrar errores en la consola
+logging.basicConfig(level=logging.ERROR)
+
+# Almacén temporal de usuarios pendientes de verificación
+# {email: {"username": str, "password": str, "codigo": int, "expira": datetime}}
+usuarios_pendientes = {}
+codigos = {}
+
+
+
+# =====================
+#  Hooks / Helpers
+# =====================
+@app.before_request
+def load_logged_in_user():
+    user_id = session.get('user_id')
+    if user_id is None:
+        g.user = None
+    else:
+        g.user = user_controller.obtener_usuario_por_id(user_id)
+
+def is_auth():
+    return g.user is not None
+
+@app.context_processor
+def inject_globals():
+    return dict(is_auth=is_auth(), user=g.user)
+
+
+# =====================
+#  Rutas públicas
+# =====================
+@app.route('/')
+def home():
+    """Página de inicio que muestra los cuestionarios públicos más recientes."""
+    db = bd.obtener_conexion()
+    cursor = db.cursor()
+    cursor.execute(
+        """
+        SELECT
+            c.id,
+            COALESCE(c.titulo, 'Sin título') as titulo,
+            c.pin,
+            c.imagen_portada,
+            (SELECT COUNT(*) FROM preguntas p WHERE p.cuestionario_id = c.id) as question_count
+        FROM cuestionarios c
+        WHERE c.estado = 'publico'
+        ORDER BY c.created_at DESC
+        LIMIT 6
+        """
+    )
+    quizzes = cursor.fetchall()
+    cursor.close()
+    db.close()
+    return render_template('home.html', title='RoBot', quizzes=quizzes)
+
+
+
+@app.errorhandler(404)
+def page_not_found(e):
+    """Maneja errores 404 (Página no encontrada)."""
+    return render_template('error.html', title='Página no encontrada'), 404
+
+@app.errorhandler(Exception)
+
+def handle_exception(e):
+    """Maneja excepciones no capturadas para evitar que la aplicación se caiga."""
+    # Si es una excepción HTTP estándar (como 404, 401, etc.), deja que Flask la maneje.
+    if isinstance(e, HTTPException):
+        return e
+
+    # Para cualquier otra excepción (errores 500), regístrala y muestra la página de error.
+    app.logger.error(f"Error no manejado: {e}", exc_info=True)
+    flash("Ha ocurrido un error inesperado en el servidor. Nuestro equipo ha sido notificado.", "error")
+    return render_template('error.html', title='Error del Sistema'), 500
+
+
+@app.route('/empezar', methods=['GET'])
+def empezar():
+     return render_template('empezar.html', title='Empezar')
+
+
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        email = request.form.get('email')
+        password = request.form.get('password')
+        user = user_controller.obtener_usuario_por_email(email)
+
+        if not user:
+            flash('No existe una cuenta con ese usuario o correo. Por favor, regístrate.', 'error')
+            return redirect(url_for('login'))
+
+        if check_password_hash(user['password'], password):
+            session['user_id'] = user['id']
+            session['user'] = {
+                'username': user['username'],
+                'email': user['email'],
+                'role': user['role']
+            }
+            flash('¡Bienvenido de nuevo!', 'success')
+            return redirect(url_for('home'))
+        else:
+            flash('Usuario o contraseña incorrectos.', 'error')
+            return redirect(url_for('login'))
+
+    return render_template('login.html', title='Iniciar Sesión')
+
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    return redirect(url_for('home'))
+
+
+# =====================
+#  Registro con verificación por correo
+# =====================
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    if request.method == 'POST':
+        email = request.form.get('email').strip()
+        username = request.form.get('username').strip()
+        password = request.form.get('password')
+
+        # Validaciones previas
+        if user_controller.obtener_usuario_por_username(username):
+            flash('El nombre de usuario ya existe', 'error')
+            return redirect(url_for('register'))
+
+        if user_controller.obtener_usuario_por_email(email):
+            flash('El correo electrónico ya está en uso', 'error')
+            return redirect(url_for('register'))
+
+        if not (email.endswith('@usat.edu.pe') or email.endswith('@usat.pe')):
+            flash('El correo debe pertenecer al dominio usat.edu.pe o usat.pe', 'error')
+            return redirect(url_for('register'))
+        # validación de minuscula, mayuscula, numero y caracter
+        pattern = r'^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&._-])[A-Za-z\d@$!%*?&._-]{8,}$'
+
+        if not re.match(pattern, password):
+            flash('La contraseña debe tener al menos 8 caracteres, incluir una mayúscula, una minúscula, un número y un carácter especial.', 'error')
+            return redirect(url_for('register'))
+
+        # Generar código de verificación
+        codigo = random.randint(100000, 999999)
+        expira = datetime.datetime.now() + datetime.timedelta(minutes=10)
+
+        usuarios_pendientes[email] = {
+            'username': username,
+            'password': password,
+            'codigo': codigo,
+            'expira': expira,
+        }
+
+        # Enviar correo con el código (si hay credenciales válidas)
+        try:
+            msg = Message(
+                'Código de confirmación - RoBot',
+                sender=app.config['MAIL_USERNAME'],
+                recipients=[email]
+            )
+            msg.body = f"Tu código de confirmación es: {codigo}\nVálido por 10 minutos."
+            mail.send(msg)
+            session['email_verificacion'] = email
+            flash('Se ha enviado un código de verificación a tu correo. Revisa tu bandeja.', 'info')
+            return redirect(url_for('verify_email'))
+        except Exception as e:
+            # Si el correo falla, se puede permitir registro directo o mostrar error.
+            # Aquí optamos por mostrar error para no crear cuentas sin verificación.
+            flash(f'No se pudo enviar el correo de verificación: {e}', 'error')
+            return redirect(url_for('register'))
+
+    return render_template('register.html', title='Registrarme')
+
+@app.route('/codigo_recuperacion', methods=['GET', 'POST'])
+def codigo_recuperacion():
+    if request.method == 'POST':
+        email = request.form.get('email').strip()
+
+        if user_controller.obtener_usuario_por_email(email):
+            # Generar código de verificación
+            codigo = random.randint(100000, 999999)
+
+            codigos[email] = {
+                'codigo': codigo,
+                'expira': datetime.datetime.now() + datetime.timedelta(minutes=10)
+            }
+
+            try:
+                msg = Message(
+                    'Código de confirmación - RoBot',
+                    sender=app.config['MAIL_USERNAME'],
+                    recipients=[email]
+                )
+                msg.body = f"Tu código de confirmación es: {codigo}\nVálido por 10 minutos."
+                mail.send(msg)
+                session['email_verificacion'] = email
+                flash('Se ha enviado un código de verificación a tu correo. Revisa tu bandeja.', 'info')
+                return redirect(url_for('verificar_recuperar_cuenta'))
+            except Exception as e:
+                # Si el correo falla, se puede permitir registro directo o mostrar error.
+                # Aquí optamos por mostrar error para no crear cuentas sin verificación.
+                flash(f'No se pudo enviar el correo de verificación: {e}', 'error')
+                return redirect(url_for('verificar_codigo'))
+        else:
+            flash('El correo electrónico no existe', 'error')
+            return redirect(url_for('recuperar_cuenta'))
+
+@app.route('/verify_email', methods=['GET', 'POST'])
+def verify_email():
+    email = session.get('email_verificacion')
+    if not email:
+        return redirect(url_for('register'))
+
+    # Validar si el correo ya pertenece a un usuario registrado
+    if user_controller.obtener_usuario_por_email(email):
+        session.pop('email_verificacion', None)
+        flash('Ya tienes una cuenta con este correo. Por favor, inicia sesión.', 'info')
+        return redirect(url_for('login'))
+
+    if request.method == 'POST':
+        codigo_ingresado = request.form.get('codigo')
+        datos = usuarios_pendientes.get(email)
+
+        if datos and str(datos['codigo']) == codigo_ingresado and datetime.datetime.now() < datos['expira']:
+            # Crear usuario definitivo
+            user_controller.insertar_usuario(datos['username'], email, datos['password'])
+
+            # Recuperar el usuario recién creado
+            nuevo_usuario = user_controller.obtener_usuario_por_email(email)
+
+            # Eliminar datos temporales
+            usuarios_pendientes.pop(email, None)
+            session.pop('email_verificacion', None)
+
+            flash('Cuenta verificada y creada correctamente ✅', 'success')
+
+            # Iniciar sesión automáticamente con la nueva cuenta
+            if nuevo_usuario:
+                session['user_id'] = nuevo_usuario['id']
+                session['user'] = {
+                    'username': nuevo_usuario['username'],
+                    'email': nuevo_usuario['email'],
+                    'role': nuevo_usuario['role']
+                }
+
+                flash('¡Bienvenido!', 'success')
+                return redirect(url_for('home'))
+            else:
+                flash('Error al iniciar sesión automáticamente. Intenta iniciar sesión manualmente.', 'warning')
+                return redirect(url_for('login'))
+        else:
+            flash('Código inválido o expirado ❌', 'error')
+
+    return render_template('emailverificacion.html', title='Verificar correo')
+
+@app.route('/verificar_codigo_recuperacion', methods=['GET', 'POST'])
+def verificar_codigo_recuperacion():
+    email = session.get('email_verificacion')
+    if not email:
+        return redirect(url_for('recuperar_cuenta'))
+
+    if request.method == 'POST':
+        codigo_ingresado = request.form.get('codigo')
+        datos = codigos.get(email)
+
+        if datos and str(datos['codigo']) == codigo_ingresado and datetime.datetime.now() < datos['expira']:
+            # Código válido → redirige al formulario de cambio de contraseña
+            codigos.pop(email, None)
+            return redirect(url_for('cambiar_contra'))  # 👈 ajusta este nombre si tu función de cambio de contraseña tiene otro nombre
+        else:
+            flash('Código inválido o expirado', 'error')
+
+    return render_template('verificar_codigo.html', title='Verificar código')
+
+@app.route('/cambiar_contra', methods=['GET'])
+def cambiar_contra():
+     return render_template('cambiar_contra.html', title='Empezar')
+
+@app.route('/resend_code', methods=['POST'])
+def resend_verification_code():
+    """Reenvía un nuevo código de verificación al correo en sesión."""
+    email = session.get('email_verificacion')
+    if not email or email not in usuarios_pendientes:
+        return jsonify({'success': False, 'message': 'No hay una verificación pendiente o la sesión ha expirado.'}), 400
+
+    # Generar nuevo código y actualizar datos
+    codigo = random.randint(100000, 999999)
+    expira = datetime.datetime.now() + datetime.timedelta(minutes=10)
+
+    usuarios_pendientes[email]['codigo'] = codigo
+    usuarios_pendientes[email]['expira'] = expira
+
+    # Enviar correo con el nuevo código
+    try:
+        msg = Message(
+            'Nuevo Código de confirmación - RoBot',
+            sender=app.config['MAIL_USERNAME'],
+            recipients=[email]
+        )
+        msg.body = f"Tu nuevo código de confirmación es: {codigo}\nVálido por 10 minutos."
+        mail.send(msg)
+        return jsonify({'success': True, 'message': 'Se ha enviado un nuevo código a tu correo.'})
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'No se pudo reenviar el correo: {e}'}), 500
+
+
+# =====================
+#  Perfil y seguridad
+# =====================
+@app.route('/settings')
+def settings():
+    if g.user is None:
+        return redirect(url_for('login'))
+    return render_template('settings.html', title='Configuración', user=g.user)
+
+
+@app.route('/update_profile', methods=['POST'])
+def update_profile():
+    if g.user is None:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+
+    data = request.get_json()
+    user_id = g.user['id']
+
+    try:
+        # Actualizar username si se proporcionó
+        if 'username' in data:
+            success, message = user_controller.actualizar_username(user_id, data['username'])
+            if not success:
+                return jsonify({'success': False, 'message': message}), 400
+
+        # Actualizar email si se proporcionó
+        if 'email' in data:
+            success, message = user_controller.actualizar_email(user_id, data['email'])
+            if not success:
+                return jsonify({'success': False, 'message': message}), 400
+
+        return jsonify({'success': True, 'message': 'Perfil actualizado correctamente'})
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/change_password', methods=['POST'])
+def change_password():
+    if g.user is None:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+
+    data = request.get_json()
+    user_id = g.user['id']
+    old_password = data.get('old_password')
+    new_password = data.get('new_password')
+
+    if not old_password or not new_password:
+        return jsonify({'success': False, 'message': 'Faltan datos'}), 400
+
+    try:
+        success, message = user_controller.actualizar_password(user_id, old_password, new_password)
+        if success:
+            return jsonify({'success': True, 'message': message})
+        else:
+            return jsonify({'success': False, 'message': message}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+# =====================
+#  Vistas de cuestionarios
+# =====================
+@app.route('/my-quizzes')
+def my_quizzes():
+    if g.user is None:
+        return redirect(url_for('login'))
+
+    db = bd.obtener_conexion()
+    created = quiz_controller.listar_cuestionarios_usuario(db, g.user['id'])
+    db.close()
+
+    # Por ahora, completados está vacío (se implementará en el futuro)
+    completed = []
+
+    return render_template('my_quizzes.html', title='Mis cuestionarios', created=created, completed=completed)
+
+@app.route('/lobby/<pin>')
+def lobby(pin):
+    """Muestra el lobby de espera según el PIN del cuestionario."""
+    if not g.user:
+        flash('Debes iniciar sesión para acceder a esta página.', 'warning')
+        return redirect(url_for('login'))
+
+    modo = request.args.get('modo', 'individual')
+
+    db = bd.obtener_conexion()
+    cursor = db.cursor()
+
+    # Buscar cuestionario y sesión según el PIN
+    cursor.execute("""
+        SELECT c.id, c.titulo, c.pin, s.id AS sesion_id, s.estado, c.user_id  
+        FROM cuestionarios c
+        JOIN sesiones_juego s ON s.cuestionario_id = c.id
+        WHERE c.pin = %s
+        ORDER BY s.id DESC
+        LIMIT 1
+    """, (pin,))
+    quiz = cursor.fetchone()
+
+    is_creator = g.user['id'] == quiz['user_id']
+
+    cursor.close()
+    db.close()
+
+    if not quiz:
+        flash('No se encontró ninguna sesión activa para este PIN.', 'error')
+        return redirect(url_for('my_quizzes'))
+    
+
+    return render_template('lobby.html', quiz=quiz, pin=quiz['pin'], modo=modo, is_creator=is_creator)
+
+@app.route('/cuestionario/<pin>/espera')
+def espera_cuestionario(pin):
+    """Página de espera para un jugador que se une a un cuestionario."""
+    db = bd.obtener_conexion()
+    cursor = db.cursor()
+
+    # Buscar el cuestionario por PIN
+    cursor.execute("SELECT id, titulo,user_id FROM cuestionarios WHERE pin = %s", (pin,))
+    quiz = cursor.fetchone()
+    is_creator = g.user['id'] == quiz['user_id']
+
+    cursor.close()
+    db.close()
+
+    if not quiz:
+        flash('El PIN del cuestionario no es válido o ha expirado.', 'error')
+        return redirect(url_for('join_quiz'))
+
+    return render_template('lobby.html', quiz=quiz, pin=pin, modo='individual',is_creator=is_creator)
+
+
+@app.route('/api/participantes/<pin>')
+def obtener_participantes(pin):
+    jugadores = jugadores_en_sesion.get(pin, [])
+
+    return jsonify({"participantes": jugadores})
+
+#Inicio de sesion de juego
+# Almacena las sesiones de juego activas temporalmente en memoria
+sesiones_activas = {}  # { pin: sesion_id }
+
+@app.route('/api/iniciar_sesion/<pin>', methods=['POST'])
+def api_iniciar_sesion(pin):
+    """Crea una sesión de juego en la base de datos y la marca como iniciada."""
+    if not g.user:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+
+    conn = None
+    try:
+        conn = bd.obtener_conexion()
+        cur = conn.cursor()
+
+        # Buscar la sesión por PIN
+        cur.execute("""
+            SELECT sj.id
+            FROM sesiones_juego sj
+            JOIN cuestionarios c ON c.id = sj.cuestionario_id
+            WHERE c.pin = %s AND sj.estado = 'esperando'
+        """, (pin,))
+        row = cur.fetchone()
+
+        if not row:
+            return jsonify({"success": False, "error": "No se encontró la sesión"}), 404
+
+        sesion_id = row['id']
+
+        # Cambiar estado a "en_progreso"
+        cur.execute("""
+            UPDATE sesiones_juego
+            SET estado = 'en_progreso', fecha_inicio = NOW()
+            WHERE id = %s
+        """, (sesion_id,))
+        conn.commit()
+
+        # Guardar en memoria
+        sesiones_activas[pin] = sesion_id
+        if pin not in jugadores_en_sesion:
+            jugadores_en_sesion[pin] = []
+
+        # Registro en consola (opcional, útil para depuración)
+        app.logger.info(f"Sesión iniciada: PIN={pin}, ID={sesion_id}")
+
+        return jsonify({
+            'success': True,
+            'message': 'Sesión iniciada correctamente',
+            'sesion_id': sesion_id,
+            'pin': pin,
+            'jugadores': jugadores_en_sesion[pin]
+        })
+
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        app.logger.error(f"Error al iniciar sesión ({pin}): {str(e)}")
+        return jsonify({'success': False, 'message': f'Error al iniciar sesión: {str(e)}'}), 500
+
+    finally:
+        if conn:
+            cur.close()
+            conn.close()
+
+
+@app.route('/sesion/<pin>/pregunta/', defaults={'num_pregunta': 1})
+@app.route('/sesion/<pin>/pregunta/<int:num_pregunta>')
+def sesion_pregunta(pin, num_pregunta):
+    """Muestra una pregunta de un cuestionario en una sesión de juego."""
+    if not g.user:
+        flash('Debes iniciar sesión para jugar.', 'warning')
+        return redirect(url_for('login'))
+
+    db = None
+    try:
+        db = bd.obtener_conexion()
+        cursor = db.cursor()
+
+        # Obtener el cuestionario a partir del PIN
+        cursor.execute("SELECT id, titulo FROM cuestionarios WHERE pin = %s", (pin,))
+        quiz = cursor.fetchone()
+
+        if not quiz:
+            cursor.close(); db.close()
+            flash('El PIN del cuestionario no es válido o ha expirado.', 'error')
+            return redirect(url_for('join_quiz'))
+
+        cuestionario_id = quiz['id']
+
+        # Obtener todas las preguntas con opciones
+        cursor.execute("""
+            SELECT p.id, p.texto_pregunta, p.tiempo_limite
+            FROM preguntas p
+            WHERE p.cuestionario_id = %s
+            ORDER BY p.orden ASC
+        """, (cuestionario_id,))
+        preguntas_db = cursor.fetchall()
+
+        preguntas_list = []
+        for p in preguntas_db:
+            cursor.execute("""
+                SELECT id, texto_opcion, es_correcta, orden
+                FROM opciones_respuesta
+                WHERE pregunta_id = %s
+                ORDER BY orden ASC
+            """, (p['id'],))
+            opciones = cursor.fetchall()
+            preguntas_list.append({
+                'id': p['id'],
+                'texto_pregunta': p['texto_pregunta'],
+                'tiempo_limite': p.get('tiempo_limite', 30),
+                'opciones': [
+                    {'id': o['id'], 'texto_opcion': o['texto_opcion'], 'es_correcta': bool(o['es_correcta'])}
+                    for o in opciones
+                ]
+            })
+
+        cursor.close()
+
+        if not preguntas_list:
+            db.close()
+            flash('Este cuestionario no tiene preguntas.', 'error')
+            return redirect(url_for('my_quizzes'))
+
+        # Si el número de pregunta solicitado es mayor que el total, el quiz ha terminado.
+        if num_pregunta > len(preguntas_list):
+            db.close()
+            return redirect(url_for('resultados_quiz', pin=pin))
+
+        pregunta_actual = preguntas_list[num_pregunta - 1]
+        tiempo_inicio_pregunta[pin] = datetime.now(timezone.utc)
+        tiempo_limite_pregunta[pin] = pregunta_actual.get('tiempo_limite', 30)
+        try:
+            respuestas_en_pregunta[pin].clear()
+        except Exception:
+            respuestas_en_pregunta[pin] = set()
+        resp = render_template(
+            'juego_pregunta.html',
+            pin=pin,
+            quiz=quiz,
+            preguntas=preguntas_list,
+            preguntas_json=preguntas_list, # Pasa la lista de Python directamente
+            num_pregunta=num_pregunta,
+            puntaje_inicial=0,
+            tiempo_limite=pregunta_actual['tiempo_limite']
+        )
+        db.close()
+        return resp
+
+    except Exception as e:
+        if db:
+            try: db.close()
+            except: pass
+        flash(f'Error al cargar la pregunta: {str(e)}', 'error')
+        return redirect(url_for('home'))
+
+@app.route('/api/sesion/responder', methods=['POST'])
+def api_responder_pregunta():
+    """Guarda la respuesta de un jugador en la sesión activa del juego.
+       Acepta opcion_id = None para registrar tiempo agotado/no respuesta.
+    """
+    if not g.user:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+
+    data = request.get_json(silent=True) or {}
+    pin = data.get('pin')
+    pregunta_id = data.get('pregunta_id')
+    opcion_id = data.get('opcion_id')  # puede ser None
+    tiempo_respuesta = data.get('tiempo_respuesta')
+
+    # Validaciones: pin, pregunta_id y tiempo_respuesta deben existir
+    if not pin or not pregunta_id or tiempo_respuesta is None:
+        return jsonify({'success': False, 'message': 'Faltan datos en la solicitud'}), 400
+
+    # Verificar que la sesión de juego exista en memoria
+    if pin not in sesiones_activas:
+        return jsonify({'success': False, 'message': 'Sesión no iniciada o expirada'}), 404
+
+    sesion_id = sesiones_activas[pin]
+    db = None
+
+    try:
+        db = bd.obtener_conexion()
+        cursor = db.cursor()
+
+        # si opcion_id no es None, comprobar si es correcta
+        es_correcta = False
+        if opcion_id is not None:
+            cursor.execute("SELECT es_correcta FROM opciones_respuesta WHERE id = %s", (opcion_id,))
+            opcion = cursor.fetchone()
+            es_correcta = bool(opcion['es_correcta']) if opcion else False
+
+        # Obtener puntos base y tiempo límite de la pregunta
+        cursor.execute("SELECT puntos, tiempo_limite FROM preguntas WHERE id = %s", (pregunta_id,))
+        pregunta = cursor.fetchone()
+        puntos_base = pregunta['puntos'] if pregunta else 1000
+        tiempo_limite = pregunta['tiempo_limite'] if pregunta else 30
+
+        # Calcular puntos: si no respondió (opcion_id is None) => 0 puntos
+        puntos_obtenidos = 0
+        if es_correcta:
+            tiempo_r = float(tiempo_respuesta)
+            if tiempo_limite <= 0:
+                tiempo_limite = 30
+            puntos_obtenidos = round((1 - (tiempo_r / (tiempo_limite * 2))) * puntos_base)
+            puntos_obtenidos = max(0, puntos_obtenidos)
+
+        # Insertar respuesta (opcion_id puede ser NULL en BD)
+        cursor.execute("""
+            INSERT INTO respuestas_participantes
+            (sesion_juego_id, user_id, pregunta_id, opcion_id, es_correcta, puntos_obtenidos, tiempo_respuesta)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """, (sesion_id, g.user['id'], pregunta_id, opcion_id, int(es_correcta), puntos_obtenidos, tiempo_respuesta))
+
+        db.commit()
+
+        # marcar en memoria que ya respondió
+        try:
+            respuestas_en_pregunta[pin].add(g.user['id'])
+        except Exception:
+            pass
+
+        # actualizar puntaje en memoria
+        jugadores = jugadores_en_sesion.get(pin, [])
+        for jugador in jugadores:
+            if jugador['user_id'] == g.user['id']:
+                jugador['puntaje'] += puntos_obtenidos
+                break
+
+        cursor.close()
+
+        return jsonify({
+            'success': True,
+            'correcta': es_correcta,
+            'puntos_obtenidos': puntos_obtenidos,
+            'puntaje_total': next((j['puntaje'] for j in jugadores if j['user_id'] == g.user['id']), puntos_obtenidos)
+        })
+
+    except Exception as e:
+        if db:
+            db.rollback()
+        return jsonify({'success': False, 'message': f'Error al guardar respuesta: {str(e)}'}), 500
+
+    finally:
+        if db:
+            db.close()
+
+
+@app.route("/api/sesion/estado/<pin>")
+def estado_sesion(pin):
+    if pin not in sesiones_activas:
+        return jsonify(success=False, message="Sesión no encontrada"), 404
+
+    sesion = sesiones_activas[pin]
+    tiempo_restante = tiempo_limite_pregunta.get(pin, 30)
+    todos_respondieron = len(respuestas_en_pregunta.get(pin, set())) >= len(jugadores_en_sesion.get(pin, []))
+
+    return jsonify({
+        "success": True,
+        "pregunta_actual": sesion.get('num_pregunta', 1),
+        "tiempo_restante": tiempo_restante,
+        "todos_respondieron": todos_respondieron
+    })
+
+
+
+@app.route('/api/sesion/limpiar_respuestas', methods=['POST'])
+def api_limpiar_respuestas():
+    data = request.get_json(silent=True) or {}
+    pin = data.get('pin')
+    if not pin:
+        return jsonify({'success': False, 'message': 'Falta pin'}), 400
+
+    respuestas_en_pregunta[pin].clear()
+    # Actualizar tiempo de inicio para la nueva pregunta (opcionalmente lo hace el servidor al render)
+    tiempo_inicio_pregunta[pin] = datetime.now(timezone.utc)
+    return jsonify({'success': True})
+
+
+@app.route('/explore')
+def explore():
+    """Explorar cuestionarios públicos (versión que consulta BD)."""
+    search_query = request.args.get('q', '').strip()
+    
+    db = bd.obtener_conexion()
+    cursor = db.cursor()
+    
+    if search_query:
+        # Búsqueda por título o PIN
+        cursor.execute(
+            """
+            SELECT id,
+                   COALESCE(titulo, 'Sin título') as titulo,
+                   pin,
+                   COALESCE(descripcion, '') as descripcion,
+                   imagen_portada
+            FROM cuestionarios
+            WHERE estado = 'publico' 
+            AND (LOWER(titulo) LIKE LOWER(%s) OR CAST(pin AS CHAR) LIKE %s)
+            ORDER BY created_at DESC
+            """,
+            (f'%{search_query}%', f'%{search_query}%')
+        )
+    else:
+        # Sin búsqueda, mostrar todos
+        cursor.execute(
+            """
+            SELECT id,
+                   COALESCE(titulo, 'Sin título') as titulo,
+                   pin,
+                   COALESCE(descripcion, '') as descripcion,
+                   imagen_portada
+            FROM cuestionarios
+            WHERE estado = 'publico'
+            ORDER BY created_at DESC
+            """
+        )
+    
+    items = cursor.fetchall()
+    cursor.close()
+    db.close()
+    return render_template('explore.html', title='Explorar', items=items, search_query=search_query)
+
+
+@app.route('/join')
+def join_quiz():
+    """Página para unirse a un cuestionario usando un PIN."""
+    return render_template('join.html', title='Unirse a Cuestionario')
+
+@app.route('/api/unirse/<pin>', methods=['POST'])
+def unirse(pin):
+    # Obtener los datos del usuario desde la sesión
+    user_id = session.get('user_id')
+    username = session.get('user', {}).get('username')
+
+    # Verificar si los datos de sesión existen
+    if not user_id or not username:
+        return jsonify({"success": False, "error": "El usuario no está autenticado"}), 400
+
+    # Si el PIN no existe en la sesión, lo inicializamos
+    if pin not in jugadores_en_sesion:
+        jugadores_en_sesion[pin] = []
+
+    # Evitar duplicados (no agregar el mismo jugador dos veces)
+    if not any(u['user_id'] == user_id for u in jugadores_en_sesion[pin]):
+        jugadores_en_sesion[pin].append({"user_id": user_id, "nombre": username, "puntaje": 0})
+
+    # Devolver los participantes actuales
+    return jsonify({"success": True, "participantes": jugadores_en_sesion[pin]})
+
+
+@app.route('/editor')
+def editor():
+    return render_template('editor.html', title='Editor', creating_quiz=True)
+
+
+@app.route('/quiz/<int:cuestionario_id>')
+def quiz_details(cuestionario_id):
+    """Ver detalles de un cuestionario público o del usuario actual"""
+    db = bd.obtener_conexion()
+    cursor = db.cursor()
+
+    # Obtener cuestionario
+    cursor.execute("""
+        SELECT c.id, c.user_id, c.titulo, c.descripcion, c.imagen_portada, c.pin, c.estado, c.created_at,
+               u.username as creator_username
+        FROM cuestionarios c
+        LEFT JOIN users u ON c.user_id = u.id
+        WHERE c.id = %s
+    """, (cuestionario_id,))
+
+    cuestionario = cursor.fetchone()
+
+    if not cuestionario:
+        cursor.close()
+        db.close()
+        flash('Cuestionario no encontrado', 'error')
+        return redirect(url_for('explore'))
+
+    # Verificar permisos:
+    # - Si es público, todos pueden verlo
+    # - Si es privado, solo el creador puede verlo en esta vista
+    if cuestionario['estado'] == 'privado':
+        if not g.user or g.user['id'] != cuestionario['user_id']:
+            cursor.close()
+            db.close()
+            flash('Este cuestionario es privado. Usa el PIN para acceder.', 'warning')
+            return redirect(url_for('join_quiz'))
+
+    # Obtener preguntas
+    cursor.execute("""
+        SELECT id, tipo_pregunta, texto_pregunta, orden, tiempo_limite, puntos
+        FROM preguntas
+        WHERE cuestionario_id = %s
+        ORDER BY orden ASC
+    """, (cuestionario_id,))
+
+    preguntas = cursor.fetchall()
+
+    # Obtener opciones para cada pregunta
+    preguntas_con_opciones = []
+    for pregunta in preguntas:
+        cursor.execute("""
+            SELECT id, texto_opcion, es_correcta, orden
+            FROM opciones_respuesta
+            WHERE pregunta_id = %s
+            ORDER BY orden ASC
+        """, (pregunta['id'],))
+
+        opciones = cursor.fetchall()
+
+        preguntas_con_opciones.append({
+            'id': pregunta['id'],
+            'texto': pregunta['texto_pregunta'],
+            'answers': [{'texto': op['texto_opcion'], 'is_correct': bool(op['es_correcta'])} for op in opciones]
+        })
+
+    cursor.close()
+    db.close()
+
+    # Construir URL completa de la imagen
+    if cuestionario['imagen_portada'] and cuestionario['imagen_portada'].strip():
+        image_url = url_for('static', filename='uploads/' + cuestionario['imagen_portada'])
+    else:
+        image_url = url_for('static', filename='img/sinimagenes.jpeg')
+
+    quiz_data = {
+        'id': cuestionario['id'],
+        'titulo': cuestionario['titulo'],
+        'descripcion': cuestionario['descripcion'],
+        'image_url': image_url,
+        'pin': cuestionario['pin'],
+        'creator_username': cuestionario['creator_username'],
+        'questions': preguntas_con_opciones
+    }
+
+    return render_template('quiz_details.html', title=quiz_data['titulo'], quiz=quiz_data)
+
+
+@app.route('/editor/<int:cuestionario_id>')
+def editor_edit(cuestionario_id):
+    """Editar un cuestionario existente"""
+    if g.user is None:
+        return redirect(url_for('login'))
+
+    db = bd.obtener_conexion()
+    response = quiz_controller.obtener_cuestionario(db, cuestionario_id)
+    db.close()
+
+    # Si hay error, redirigir a my_quizzes
+    if response[1] != 200:
+        flash('Cuestionario no encontrado', 'error')
+        return redirect(url_for('my_quizzes'))
+
+    cuestionario = response[0].get_json()['cuestionario']
+    return render_template('editor.html', title='Editor', creating_quiz=False, cuestionario=cuestionario)
+
+
+# =====================
+#  API de cuestionarios
+# =====================
+@app.route('/api/cuestionario', methods=['POST'])
+def crear_cuestionario():
+    """Crear un nuevo cuestionario"""
+    if g.user is None:
+        return jsonify({'error': 'No autorizado'}), 401
+
+    try:
+        data = {}
+
+        if request.is_json:
+            json_data = request.get_json()
+            data['titulo'] = json_data.get('titulo')
+            data['descripcion'] = json_data.get('descripcion')
+            data['preguntas'] = json_data.get('preguntas', [])
+            data['pin'] = json_data.get('pin', '')
+            data['estado'] = json_data.get('estado', 'publico')
+        else:
+            data['titulo'] = request.form.get('titulo')
+            data['descripcion'] = request.form.get('descripcion')
+            data['pin'] = request.form.get('pin', '')
+            data['estado'] = request.form.get('estado', 'publico')
+
+            import json
+            preguntas_str = request.form.get('preguntas', '[]')
+            try:
+                data['preguntas'] = json.loads(preguntas_str) if preguntas_str else []
+            except Exception:
+                data['preguntas'] = []
+
+        db = bd.obtener_conexion()
+        response = quiz_controller.crear_cuestionario(db, data, request.files, app.config['UPLOAD_FOLDER'])
+        db.close()
+        return response
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/cuestionario/<int:cuestionario_id>', methods=['PUT', 'POST'])
+def actualizar_cuestionario(cuestionario_id):
+    """Actualizar un cuestionario existente"""
+    if g.user is None:
+        return jsonify({'error': 'No autorizado'}), 401
+
+    try:
+        data = {}
+
+        if request.is_json:
+            json_data = request.get_json()
+            data['titulo'] = json_data.get('titulo')
+            data['descripcion'] = json_data.get('descripcion')
+            data['preguntas'] = json_data.get('preguntas', [])
+            data['pin'] = json_data.get('pin', '')
+            data['estado'] = json_data.get('estado', 'publico')
+        else:
+            data['titulo'] = request.form.get('titulo')
+            data['descripcion'] = request.form.get('descripcion')
+            data['pin'] = request.form.get('pin', '')
+            data['estado'] = request.form.get('estado', 'publico')
+
+            import json
+            preguntas_str = request.form.get('preguntas', '[]')
+            try:
+                data['preguntas'] = json.loads(preguntas_str) if preguntas_str else []
+            except Exception:
+                data['preguntas'] = []
+
+        db = bd.obtener_conexion()
+        response = quiz_controller.actualizar_cuestionario(
+            db, cuestionario_id, data, request.files, app.config['UPLOAD_FOLDER']
+        )
+        db.close()
+        return response
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/cuestionario/<int:cuestionario_id>', methods=['GET'])
+def obtener_cuestionario(cuestionario_id):
+    """Obtener un cuestionario con todas sus preguntas"""
+    if g.user is None:
+        return jsonify({'error': 'No autorizado'}), 401
+
+    db = bd.obtener_conexion()
+    response = quiz_controller.obtener_cuestionario(db, cuestionario_id)
+    db.close()
+    return response
+
+
+@app.route('/api/cuestionario/<int:cuestionario_id>', methods=['DELETE'])
+def eliminar_cuestionario(cuestionario_id):
+    """Eliminar un cuestionario"""
+    if g.user is None:
+        return jsonify({'error': 'No autorizado'}), 401
+
+    db = bd.obtener_conexion()
+    response = quiz_controller.eliminar_cuestionario(db, cuestionario_id)
+    db.close()
+    return response
+
+@app.route('/Contactanos')
+def Contactanos():
+    return render_template('contact.html')
+
+@app.route('/Nosotros')
+def Nosotros():
+    return render_template('about_us.html')
+
+@app.route('/Desarrolladores')
+def Desarrolladores():
+    return render_template('developers.html')
+
+@app.route('/Preguntas_Frecuentes')
+def Preguntas_Frecuentes():
+    return render_template('faq.html')
+
+@app.route('/Soporte_Tecnico')
+def Soporte_Tecnico():
+    return render_template('technical_support.html')
+# =====================
+#  Main
+# =====================
+
+@app.route('/delete_account', methods=['POST'])
+def delete_account():
+    """Eliminar la cuenta del usuario actual"""
+    if g.user is None:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+
+    user_id = g.user['id']
+
+    try:
+        db = bd.obtener_conexion()
+        success, message = user_controller.eliminar_usuario(db, user_id)
+        db.close()
+
+        if success:
+            session.clear()  # cerrar sesión tras eliminar cuenta
+            return jsonify({'success': True, 'message': message})
+        else:
+            return jsonify({'success': False, 'message': message}), 400
+
+    except Exception as e:
+        return jsonify({'success': False, 'message': 'Error interno al eliminar cuenta'}), 500
+
+@app.route('/recuperar_cuenta')
+def recuperar_cuenta():
+    return render_template('recuperar_cuenta.html')
+
+@app.route('/verificar_recuperar_cuenta')
+def verificar_recuperar_cuenta():
+    return render_template('verificar_recuperar_cuenta.html')
+
+@app.route('/cambiar_contrasena', methods=['GET', 'POST'])
+def cambiar_contrasena():
+    if request.method == 'POST':
+        nueva = request.form['new-password']
+        confirmar = request.form['confirm-password']
+        email = session.get('email_verificacion')  # el correo que guardaste tras verificar el código
+
+        if nueva != confirmar:
+            return render_template('cambiar_contra.html', mensaje="Las contraseñas no coinciden")
+
+        if email:
+            user_controller.actualizar_password_por_email(email, nueva)
+            session.pop('email_verificacion', None)  # limpia la sesión
+            return redirect(url_for('login'))  # redirige al inicio o login
+
+        return render_template('cambiar_contra.html', mensaje="Sesión inválida o expirada")
+
+    return render_template('cambiar_contra.html')
+
+# === RUTAS PARA GRUPOS ===
+
+@app.route('/grupos')
+def grupos():
+    """Página principal de gestión de grupos"""
+    if not g.user:
+        flash('Debes iniciar sesión para acceder a los grupos', 'warning')
+        return redirect(url_for('login'))
+    
+    # Obtener grupos del usuario
+    db = bd.obtener_conexion()
+    cursor = db.cursor()
+    
+    # Grupos donde el usuario es miembro
+    cursor.execute("""
+        SELECT g.id, g.nombre, g.descripcion, g.codigo, g.es_publico, g.created_at,
+               CASE WHEN g.admin_id = %s THEN true ELSE false END as es_admin,
+               COUNT(gm.user_id) as miembros_count
+        FROM grupos g
+        LEFT JOIN grupo_miembros gm ON g.id = gm.grupo_id
+        WHERE g.id IN (
+            SELECT grupo_id FROM grupo_miembros WHERE user_id = %s
+        )
+        GROUP BY g.id, g.nombre, g.descripcion, g.codigo, g.es_publico, g.created_at, g.admin_id
+        ORDER BY g.created_at DESC
+    """, (g.user['id'], g.user['id']))
+    
+    mis_grupos = cursor.fetchall()
+    
+    # Grupos públicos disponibles (donde el usuario NO es miembro)
+    cursor.execute("""
+        SELECT g.id, g.nombre, g.descripcion, g.codigo, g.es_publico, g.created_at,
+               false as es_admin,
+               COUNT(gm.user_id) as miembros_count
+        FROM grupos g
+        LEFT JOIN grupo_miembros gm ON g.id = gm.grupo_id
+        WHERE g.es_publico = true 
+        AND g.id NOT IN (
+            SELECT grupo_id FROM grupo_miembros WHERE user_id = %s
+        )
+        GROUP BY g.id, g.nombre, g.descripcion, g.codigo, g.es_publico, g.created_at
+        ORDER BY g.created_at DESC
+    """, (g.user['id'],))
+    
+    grupos_publicos = cursor.fetchall()
+    cursor.close()
+    db.close()
+    
+    return render_template('grupos.html', 
+                         title='Grupos', 
+                         grupos=mis_grupos, 
+                         grupos_publicos=grupos_publicos)
+
+@app.route('/api/grupos/crear', methods=['POST'])
+def api_crear_grupo():
+    """API para crear un nuevo grupo"""
+    if not g.user:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+    
+    data = request.get_json()
+    nombre = data.get('nombre', '').strip()
+    descripcion = data.get('descripcion', '').strip()
+    es_publico = data.get('es_publico', False)
+    
+    if not nombre:
+        return jsonify({'success': False, 'message': 'El nombre del grupo es requerido'})
+    
+    # Generar código único de 8 caracteres
+    import string
+    import random
+    codigo = ''.join(random.choices(string.ascii_uppercase + string.digits, k=8))
+    
+    try:
+        db = bd.obtener_conexion()
+        cursor = db.cursor()
+        
+        # Crear grupo
+        cursor.execute("""
+            INSERT INTO grupos (nombre, descripcion, codigo, es_publico, admin_id, created_at)
+            VALUES (%s, %s, %s, %s, %s, NOW())
+        """, (nombre, descripcion, codigo, es_publico, g.user['id']))
+        
+        grupo_id = cursor.lastrowid
+        
+        # Agregar admin como miembro
+        cursor.execute("""
+            INSERT INTO grupo_miembros (grupo_id, user_id, joined_at)
+            VALUES (%s, %s, NOW())
+        """, (grupo_id, g.user['id']))
+        
+        db.commit()
+        cursor.close()
+        db.close()
+        
+        return jsonify({
+            'success': True, 
+            'message': 'Grupo creado exitosamente',
+            'grupo_id': grupo_id,
+            'codigo': codigo
+        })
+        
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'Error al crear grupo: {str(e)}'})
+
+@app.route('/api/grupos/unirse', methods=['POST'])
+def api_unirse_grupo():
+    """API para unirse a un grupo por código"""
+    if not g.user:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+    
+    data = request.get_json()
+    codigo = data.get('codigo', '').strip().upper()
+    
+    if len(codigo) != 8:
+        return jsonify({'success': False, 'message': 'El código debe tener 8 caracteres'})
+    
+    try:
+        db = bd.obtener_conexion()
+        cursor = db.cursor()
+        
+        # Buscar grupo por código
+        cursor.execute("SELECT id, nombre FROM grupos WHERE codigo = %s", (codigo,))
+        grupo = cursor.fetchone()
+        
+        if not grupo:
+            return jsonify({'success': False, 'message': 'Grupo no encontrado'})
+        
+        # Verificar si ya es miembro
+        cursor.execute("""
+            SELECT id FROM grupo_miembros 
+            WHERE grupo_id = %s AND user_id = %s
+        """, (grupo['id'], g.user['id']))
+        
+        if cursor.fetchone():
+            return jsonify({'success': False, 'message': 'Ya eres miembro de este grupo'})
+        
+        # Agregar como miembro
+        cursor.execute("""
+            INSERT INTO grupo_miembros (grupo_id, user_id, joined_at)
+            VALUES (%s, %s, NOW())
+        """, (grupo['id'], g.user['id']))
+        
+        db.commit()
+        cursor.close()
+        db.close()
+        
+        return jsonify({
+            'success': True, 
+            'message': f'Te has unido al grupo "{grupo["nombre"]}"'
+        })
+        
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'Error al unirse al grupo: {str(e)}'})
+
+@app.route('/api/grupos/salir', methods=['POST'])
+def api_salir_grupo():
+    """API para salir de un grupo"""
+    if not g.user:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+    
+    data = request.get_json()
+    grupo_id = data.get('grupo_id')
+    
+    try:
+        db = bd.obtener_conexion()
+        cursor = db.cursor()
+        
+        # Verificar si es miembro
+        cursor.execute("""
+            SELECT id FROM grupo_miembros 
+            WHERE grupo_id = %s AND user_id = %s
+        """, (grupo_id, g.user['id']))
+        
+        if not cursor.fetchone():
+            return jsonify({'success': False, 'message': 'No eres miembro de este grupo'})
+        
+        # Remover del grupo
+        cursor.execute("""
+            DELETE FROM grupo_miembros 
+            WHERE grupo_id = %s AND user_id = %s
+        """, (grupo_id, g.user['id']))
+        
+        db.commit()
+        cursor.close()
+        db.close()
+        
+        return jsonify({'success': True, 'message': 'Has salido del grupo'})
+        
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'Error al salir del grupo: {str(e)}'})
+
+@app.route('/api/grupos/cuestionarios')
+def api_grupos_cuestionarios():
+    """API para obtener cuestionarios disponibles para grupos"""
+    if not g.user:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+    
+    try:
+        db = bd.obtener_conexion()
+        cursor = db.cursor()
+        
+        # Obtener cuestionarios públicos y del usuario
+        cursor.execute("""
+            SELECT c.id, c.titulo, c.descripcion, c.pin, c.imagen_portada,
+                   COUNT(p.id) as preguntas_count
+            FROM cuestionarios c
+            LEFT JOIN preguntas p ON c.id = p.cuestionario_id
+            WHERE c.estado = 'publico' OR c.user_id = %s
+            GROUP BY c.id, c.titulo, c.descripcion, c.pin, c.imagen_portada
+            ORDER BY c.created_at DESC
+        """, (g.user['id'],))
+        
+        cuestionarios = cursor.fetchall()
+        cursor.close()
+        db.close()
+        
+        return jsonify({
+            'success': True,
+            'quizzes': cuestionarios
+        })
+        
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'Error al cargar cuestionarios: {str(e)}'})
+
+@app.route('/api/grupos/iniciar-cuestionario', methods=['POST'])
+def api_iniciar_cuestionario_grupo():
+    """API para iniciar un cuestionario en grupo"""
+    if not g.user:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+    
+    data = request.get_json()
+    grupo_id = data.get('grupo_id')
+    cuestionario_id = data.get('cuestionario_id')
+    
+    try:
+        db = bd.obtener_conexion()
+        cursor = db.cursor()
+        
+        # Verificar que el usuario es miembro del grupo
+        cursor.execute("""
+            SELECT id FROM grupo_miembros 
+            WHERE grupo_id = %s AND user_id = %s
+        """, (grupo_id, g.user['id']))
+        
+        if not cursor.fetchone():
+            return jsonify({'success': False, 'message': 'No eres miembro de este grupo'})
+        
+        # Generar un session_code único
+        import string
+        import random
+        while True:
+            session_code = ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
+            cursor.execute("SELECT id FROM sesiones_grupo WHERE session_code = %s", (session_code,))
+            if not cursor.fetchone():
+                break
+
+        # Crear sesión de cuestionario en grupo
+        cursor.execute("""
+            INSERT INTO sesiones_grupo (grupo_id, cuestionario_id, iniciado_por, created_at, session_code)
+            VALUES (%s, %s, %s, NOW(), %s)
+        """, (grupo_id, cuestionario_id, g.user['id'], session_code))
+        
+        sesion_id = cursor.lastrowid
+        db.commit()
+        cursor.close()
+        db.close()
+        
+        return jsonify({
+            'success': True,
+            'sesion_id': sesion_id,
+            'message': 'Cuestionario iniciado en el grupo'
+        })
+        
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'Error al iniciar cuestionario: {str(e)}'})
+
+@app.route('/grupo/quiz/<int:sesion_id>')
+def grupo_quiz(sesion_id):
+    """Página para rendir cuestionario en grupo"""
+    if not g.user:
+        flash('Debes iniciar sesión para participar', 'warning')
+        return redirect(url_for('login'))
+    
+    try:
+        db = bd.obtener_conexion()
+        cursor = db.cursor()
+        
+        # Obtener información de la sesión
+        cursor.execute("""
+            SELECT sg.id, sg.grupo_id, sg.cuestionario_id, sg.estado,
+                   g.nombre as grupo_nombre, c.titulo, c.pin, c.descripcion
+            FROM sesiones_grupo sg
+            JOIN grupos g ON sg.grupo_id = g.id
+            JOIN cuestionarios c ON sg.cuestionario_id = c.id
+            WHERE sg.id = %s
+        """, (sesion_id,))
+        
+        sesion = cursor.fetchone()
+        
+        if not sesion:
+            flash('Sesión no encontrada', 'error')
+            return redirect(url_for('grupos'))
+        
+        # Verificar que el usuario es miembro del grupo
+        cursor.execute("""
+            SELECT id FROM grupo_miembros 
+            WHERE grupo_id = %s AND user_id = %s
+        """, (sesion['grupo_id'], g.user['id']))
+        
+        if not cursor.fetchone():
+            flash('No eres miembro de este grupo', 'error')
+            return redirect(url_for('grupos'))
+        
+        # Obtener miembros del grupo
+        cursor.execute("""
+            SELECT u.id, u.username, ues.esta_listo
+            FROM grupo_miembros gm
+            JOIN users u ON gm.user_id = u.id
+            LEFT JOIN usuario_estado_grupo ues ON ues.user_id = u.id AND ues.sesion_id = %s
+            WHERE gm.grupo_id = %s
+        """, (sesion_id, sesion['grupo_id']))
+        
+        miembros = cursor.fetchall()
+        
+        # Obtener preguntas del cuestionario
+        cursor.execute("""
+            SELECT p.id, p.texto_pregunta, p.tiempo_limite, p.puntos
+            FROM preguntas p
+            WHERE p.cuestionario_id = %s
+            ORDER BY p.orden ASC
+        """, (sesion['cuestionario_id'],))
+        
+        preguntas = cursor.fetchall()
+
+        # Obtener opciones para cada pregunta
+        preguntas_con_opciones = []
+        for pregunta in preguntas:
+            cursor.execute("""
+                SELECT id, texto_opcion, es_correcta
+                FROM opciones_respuesta
+                WHERE pregunta_id = %s
+                ORDER BY orden ASC
+            """, (pregunta['id'],))
+            opciones = cursor.fetchall()
+            preguntas_con_opciones.append({
+                'id': pregunta['id'],
+                'text': pregunta['texto_pregunta'],
+                'time_limit': pregunta['tiempo_limite'],
+                'options': [{'id': o['id'], 'text': o['texto_opcion'], 'is_correct': bool(o['es_correcta'])} for o in opciones]
+            })
+        
+        cursor.close()
+        db.close()
+        
+        return render_template('grupo_quiz.html', 
+                             sesion_id=sesion_id,
+                             grupo={'nombre': sesion['grupo_nombre']},
+                             cuestionario={
+                                 'titulo': sesion['titulo'],
+                                 'pin': sesion['pin'],
+                                 'preguntas_count': len(preguntas)
+                             },
+                             miembros=miembros,
+                             preguntas_json=json.dumps(preguntas_con_opciones))
+        
+    except Exception as e:
+        flash(f'Error al cargar el cuestionario: {str(e)}', 'error')
+        return redirect(url_for('grupos'))
+
+@app.route('/api/grupo/ready', methods=['POST'])
+def api_grupo_ready():
+    """API para marcar usuario como listo y, si todos están listos, iniciar la sesión."""
+    if not g.user:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+    
+    data = request.get_json()
+    sesion_id = data.get('sesion_id')
+    ready = bool(data.get('ready', False))
+    
+    try:
+        db = bd.obtener_conexion()
+        cursor = db.cursor()
+        
+        # 1) Upsert del estado del usuario en la sesión
+        cursor.execute("""
+            INSERT INTO usuario_estado_grupo (sesion_id, user_id, esta_listo)
+            VALUES (%s, %s, %s)
+            ON DUPLICATE KEY UPDATE esta_listo = VALUES(esta_listo)
+        """, (sesion_id, g.user['id'], ready))
+        
+        # 2) Obtener grupo de la sesión
+        cursor.execute("SELECT grupo_id FROM sesiones_grupo WHERE id = %s", (sesion_id,))
+        row = cursor.fetchone()
+        if not row:
+            cursor.close(); db.close()
+            return jsonify({'success': False, 'message': 'Sesión no encontrada'}), 404
+        grupo_id = row['grupo_id']
+        
+        # 3) Contar miembros del grupo
+        cursor.execute("SELECT COUNT(*) AS total FROM grupo_miembros WHERE grupo_id = %s", (grupo_id,))
+        total_miembros = cursor.fetchone()['total']
+        
+        # 4) Contar cuántos están listos en esta sesión
+        cursor.execute("""
+            SELECT COUNT(*) AS listos
+            FROM usuario_estado_grupo
+            WHERE sesion_id = %s AND esta_listo = 1
+        """, (sesion_id,))
+        listos = cursor.fetchone()['listos']
+        
+        all_ready = (total_miembros > 0 and listos == total_miembros)
+        
+        # 5) Si todos listos, pasar a 'en_progreso' y setear started_at
+        if all_ready:
+            cursor.execute("""
+                UPDATE sesiones_grupo
+                SET estado = 'en_progreso', started_at = NOW()
+                WHERE id = %s
+            """, (sesion_id,))
+        
+        # 6) Obtener la lista actualizada de miembros y su estado "listo"
+        cursor.execute("""
+            SELECT u.id, u.username, COALESCE(ues.esta_listo, 0) as ready
+            FROM grupo_miembros gm
+            JOIN users u ON gm.user_id = u.id
+            LEFT JOIN usuario_estado_grupo ues ON ues.user_id = u.id AND ues.sesion_id = %s
+            WHERE gm.grupo_id = %s
+        """, (sesion_id, grupo_id))
+        
+        miembros_actualizados = cursor.fetchall()
+        
+        db.commit()
+        cursor.close(); db.close()
+        
+        return jsonify({'success': True, 'all_ready': all_ready, 'members': miembros_actualizados})
+        
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'Error: {str(e)}'}), 500
+
+
+
+@app.route('/api/grupo/status/<int:sesion_id>')
+def api_grupo_status(sesion_id):
+    """API para obtener el estado de la sesión"""
+    if not g.user:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+    
+    try:
+        db = bd.obtener_conexion()
+        cursor = db.cursor()
+        
+        cursor.execute("SELECT estado FROM sesiones_grupo WHERE id = %s", (sesion_id,))
+        sesion = cursor.fetchone()
+        
+        if not sesion:
+            return jsonify({'success': False, 'message': 'Sesión no encontrada'})
+        
+        cursor.close()
+        db.close()
+        
+        return jsonify({
+            'success': True,
+            'status': sesion['estado']
+        })
+        
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'Error: {str(e)}'})
+
+@app.route('/api/grupo/answer', methods=['POST'])
+def api_grupo_answer():
+    """API para enviar respuesta del usuario"""
+    if not g.user:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+    
+    data = request.get_json()
+    sesion_id = data.get('sesion_id')
+    question_id = data.get('question_id')
+    answer_id = data.get('answer_id')
+    
+    try:
+        db = bd.obtener_conexion()
+        cursor = db.cursor()
+        
+        # Obtener información de la opción
+        cursor.execute("""
+            SELECT es_correcta FROM opciones_respuesta 
+            WHERE id = %s AND pregunta_id = %s
+        """, (answer_id, question_id))
+        
+        opcion = cursor.fetchone()
+        if not opcion:
+            return jsonify({'success': False, 'message': 'Opción no encontrada'})
+        
+        # Guardar respuesta
+        cursor.execute("""
+            INSERT INTO respuestas_grupo (sesion_id, user_id, pregunta_id, opcion_id, es_correcta, puntos)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE opcion_id = %s, es_correcta = %s, puntos = %s
+        """, (sesion_id, g.user['id'], question_id, answer_id, 
+              opcion['es_correcta'], 10 if opcion['es_correcta'] else 0,
+              answer_id, opcion['es_correcta'], 10 if opcion['es_correcta'] else 0))
+        
+        db.commit()
+        cursor.close()
+        db.close()
+        
+        return jsonify({'success': True})
+        
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'Error: {str(e)}'})
+
+@app.route('/api/grupo/results/<int:sesion_id>')
+def api_grupo_results(sesion_id):
+    """API para obtener resultados del grupo"""
+    if not g.user:
+        return jsonify({'success': False, 'message': 'No autorizado'}), 401
+    
+    try:
+        db = bd.obtener_conexion()
+        cursor = db.cursor()
+        
+        # Obtener el total de preguntas del cuestionario de esta sesión
+        cursor.execute("""
+            SELECT COUNT(p.id) as total_preguntas
+            FROM sesiones_grupo sg
+            JOIN preguntas p ON sg.cuestionario_id = p.cuestionario_id
+            WHERE sg.id = %s
+        """, (sesion_id,))
+        total_preguntas_row = cursor.fetchone()
+        total_preguntas = total_preguntas_row['total_preguntas'] if total_preguntas_row else 0
+
+        # Obtener puntuaciones y aciertos de todos los usuarios
+        cursor.execute("""
+            SELECT 
+                u.username, 
+                SUM(rg.puntos) as score,
+                SUM(rg.es_correcta) as correct_answers
+            FROM respuestas_grupo rg
+            JOIN users u ON rg.user_id = u.id
+            WHERE rg.sesion_id = %s
+            GROUP BY u.id, u.username
+            ORDER BY score DESC
+        """, (sesion_id,))
+        resultados = cursor.fetchall()
+
+        # Añadir el total de preguntas a cada resultado
+        for r in resultados:
+            r['total_questions'] = total_preguntas
+
+        cursor.close()
+        db.close()
+        
+        return jsonify({
+            'success': True,
+            'results': resultados
+        })
+        
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'Error: {str(e)}'})
+
+@app.route('/resultados/<pin>')
+def resultados_quiz(pin):
+    """Página de resultados para una sesión de juego individual."""
+    if not g.user:
+        flash('Debes iniciar sesión para ver los resultados.', 'warning')
+        return redirect(url_for('login'))
+
+    db = None
+    game_data = {
+        "totalTime": 0,
+        "questions": [],
+        "participants": []
+    }
+
+    try:
+        db = bd.obtener_conexion()
+        cursor = db.cursor()
+
+        # 1. Obtener el cuestionario por PIN
+        cursor.execute("""
+            SELECT id, titulo, created_at FROM cuestionarios WHERE pin = %s
+        """, (pin,))
+        quiz_info = cursor.fetchone()
+
+        if not quiz_info:
+            flash('Cuestionario con ese PIN no encontrado.', 'error')
+            return redirect(url_for('home'))
+
+        cuestionario_id = quiz_info['id']
+
+        # 2. Obtener todas las preguntas del cuestionario para el JSON
+        cursor.execute("""
+            SELECT id, texto_pregunta as text, orden
+            FROM preguntas
+            WHERE cuestionario_id = %s ORDER BY orden
+        """, (cuestionario_id,))
+        game_data['questions'] = cursor.fetchall()
+
+        # 3. Obtener todas las sesiones de juego para este cuestionario
+        cursor.execute("""
+            SELECT id, user_id, fecha_inicio, fecha_fin FROM sesiones_juego
+            WHERE cuestionario_id = %s AND user_id IS NOT NULL
+        """, (cuestionario_id,))
+        sesiones = cursor.fetchall()
+
+        if not sesiones:
+            flash('Aún no se ha jugado ninguna partida para este cuestionario.', 'info')
+            return redirect(url_for('quiz_details', cuestionario_id=cuestionario_id))
+
+        # 4. Procesar los resultados de todas las sesiones
+        participants_map = {}
+        total_game_duration = 0
+
+        for sesion in sesiones:
+            # Calcular duración total del juego
+            if sesion.get('fecha_inicio') and sesion.get('fecha_fin'):
+                duration = (sesion['fecha_fin'] - sesion['fecha_inicio']).total_seconds()
+                total_game_duration = max(total_game_duration, duration)
+
+            # Obtener respuestas de esta sesión
+            cursor.execute("""
+                SELECT
+                    rp.user_id,
+                    u.username,
+                    rp.pregunta_id,
+                    rp.es_correcta,
+                    rp.puntos_obtenidos,
+                    rp.tiempo_respuesta,
+                    op.texto_opcion as choice
+                FROM respuestas_participantes rp
+                JOIN users u ON rp.user_id = u.id
+                LEFT JOIN opciones_respuesta op ON rp.opcion_id = op.id
+                WHERE rp.sesion_juego_id = %s
+            """, (sesion['id'],))
+            respuestas = cursor.fetchall()
+
+            for r in respuestas:
+                user_id = r['user_id']
+                if user_id not in participants_map:
+                    participants_map[user_id] = {
+                        "id": user_id,
+                        "name": r['username'],
+                        "answers": []
+                    }
+                
+                participants_map[user_id]['answers'].append({
+                    "questionId": r['pregunta_id'],
+                    "correct": bool(r['es_correcta']),
+                    "points": r['puntos_obtenidos'],
+                    "time": float(r['tiempo_respuesta']) if r['tiempo_respuesta'] is not None else 0,
+                    "choice": r['choice'] or "N/A"
+                })
+
+        game_data['participants'] = list(participants_map.values())
+        game_data['totalTime'] = total_game_duration
+
+        return render_template('resultados_quiz.html',
+                               title=f"Resultados de {quiz_info['titulo']}",
+                               game_data_json=json.dumps(game_data, default=str))
+
+    except Exception as e:
+        flash(f'Error al cargar los resultados: {str(e)}', 'error')
+        return redirect(url_for('home'))
+
+def generar_pin():
+    return str(random.randint(100000, 999999))
+
+# ============================================================
+# API: CREAR SESIÓN DE JUEGO (desde el host)
+# ============================================================
+def generar_pin():
+    return str(random.randint(100000, 999999))
+
+# ============================================================
+# API: CREAR SESIÓN DE JUEGO (desde el host)
+# ============================================================
+@app.route('/api/crear_sesion/<int:cuestionario_id>', methods=['POST'])
+def crear_sesion(cuestionario_id):
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({"success": False, "error": "Usuario no autenticado"})
+
+    try:
+        # Obtener conexión y cursor
+        conn = bd.obtener_conexion()
+        if conn is None:
+            return jsonify({"success": False, "error": "No se pudo conectar a la base de datos"})
+
+        cur = conn.cursor()
+
+        # Generar PIN único
+        while True:
+            pin = generar_pin()
+            cur.execute("SELECT COUNT(*) AS total FROM cuestionarios WHERE pin = %s", (pin,))
+            result = cur.fetchone()
+            if result and result['total'] == 0:
+                break
+
+        # Guardar el PIN en el cuestionario
+        cur.execute("UPDATE cuestionarios SET pin = %s WHERE id = %s", (pin, cuestionario_id,))
+
+        # Crear la sesión
+        cur.execute("""
+            INSERT INTO sesiones_juego (cuestionario_id, created_by, estado)
+            VALUES (%s, %s, 'esperando')
+        """, (cuestionario_id, user_id,))
+
+        # Confirmar cambios
+        conn.commit()
+
+        return jsonify({"success": True, "pin": pin})
+
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        traceback.print_exc()
+        return jsonify({"success": False, "error": str(e)})
+
+    finally:
+        try:
+            if cur:
+                cur.close()
+            if conn:
+                conn.close()
+        except Exception:
+            pass
+
+
+# ============================================================
+# API: OBTENER PARTICIPANTES DEL LOBBY
+# ============================================================
+
+
+#@app.route('/api/participantes')
+def obtener_participantes():
+    pin = request.args.get('pin')
+    if not pin:
+        return jsonify({"participantes": []})
+
+    conn = bd.obtener_conexion()
+    cur = conn.cursor()  # <-- Diccionario
+
+    try:
+        # Buscar el cuestionario y sesión activa
+        cur.execute("""
+            SELECT c.id AS cuestionario_id, sj.id AS sesion_id
+            FROM cuestionarios c
+            JOIN sesiones_juego sj ON sj.cuestionario_id = c.id
+            WHERE c.pin = %s AND sj.estado = 'esperando'
+        """, (pin,))
+        sesion = cur.fetchone()
+
+        if not sesion:
+            return jsonify({"participantes": []})
+
+        # Traer los jugadores conectados (miembros del grupo o lista temporal)
+        cur.execute("""
+            SELECT u.username AS nombre, 0 AS puntaje
+            FROM grupo_miembros gm
+            JOIN grupos g ON g.id = gm.grupo_id
+            JOIN users u ON u.id = gm.user_id
+            WHERE g.codigo = %s
+            ORDER BY gm.joined_at ASC
+        """, (pin,))
+
+        jugadores = cur.fetchall()  # ya son diccionarios gracias a DictCursor
+
+        return jsonify({"participantes": jugadores})
+
+    except Exception as e:
+        return jsonify({"participantes": []})
+
+    finally:
+        cur.close()
+        conn.close()
+
+
+# ============================================================
+# API: INICIAR CUESTIONARIO (host presiona “Iniciar”)
+# ============================================================
+#@app.route('/api/iniciar_sesion/<pin>', methods=['POST'])
+def iniciar_sesion(pin):
+    conn = bd.get_connection()
+    cur = conn.cursor()
+
+    # Buscar la sesión por PIN
+    cur.execute("""
+        SELECT sj.id
+        FROM sesiones_juego sj
+        JOIN cuestionarios c ON c.id = sj.cuestionario_id
+        WHERE c.pin = %s AND sj.estado = 'esperando'
+    """, (pin,))
+    row = cur.fetchone()
+
+    if not row:
+        cur.close()
+        conn.close()
+        return jsonify({"success": False, "error": "No se encontró la sesión"})
+
+    sesion_id = row[0]
+
+    # Cambiar estado a "en_progreso"
+    cur.execute("""
+        UPDATE sesiones_juego
+        SET estado = 'en_progreso', fecha_inicio = NOW()
+        WHERE id = %s
+    """, (sesion_id,))
+    conn.commit()
+
+    cur.close()
+    conn.close()
+
+    return jsonify({"success": True})
+
+# ============================================================
+# API: ESTADO DE SESIÓN 
+# ============================================================
+@app.route('/api/estado_sesion/<int:pin>')
+def estado_sesion(pin):
+    if not pin:
+        return jsonify({"estado": "no_encontrada"})
+
+    conn = bd.obtener_conexion()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT sj.estado
+        FROM sesiones_juego sj
+        JOIN cuestionarios c ON c.id = sj.cuestionario_id
+        WHERE c.pin = %s
+        ORDER BY sj.id DESC LIMIT 1
+    """, (pin,))
+    data = cur.fetchone()
+    cur.close()
+    conn.close()
+    
+    if not data:
+        return jsonify({"estado": "no_encontrada"})
+
+    return jsonify({"estado": data['estado']})
+
+
+if __name__ == '__main__':
+    # Ya no es necesario crear la carpeta aquí; se crea arriba en tiempo de carga.
+    app.run(debug=True)

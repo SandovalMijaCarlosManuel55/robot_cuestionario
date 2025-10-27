@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block page_css %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/home.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/nosotros.css') }}">
+{% endblock %}
+{% block content %}
+
+    <main class="page-main main-container">
+        <section class="hero-section">
+            <h1 class="hero-title">SOBRE NOSOTROS – ROBOT</h1>
+            <p class="hero-subtitle">
+                <a href="#mision">Misión</a> |
+                <a href="#historia">Historia</a> |
+                <a href="#valores">Valores</a> |
+                <a href="#equipo">Equipo</a>
+            </p>
+
+            <div class="about-content">
+                <div id="quienes-somos" class="about-block">
+                    <h2>Quiénes somos</h2>
+                    <p><strong>Robot</strong> es una plataforma educativa desarrollada en la
+                        <strong>Universidad Santo Toribio de Mogrovejo (USAT)</strong> que busca fomentar la educación
+                        y hacer el aprendizaje divertido.</p>
+                    <p>Nuestra visión es democratizar el acceso a herramientas educativas de calidad que permitan a docentes y estudiantes explorar nuevas metodologías de enseñanza-aprendizaje, preparándolos para los desafíos del mundo actual.</p>
+                </div>
+
+                <div id="mision" class="about-block">
+                    <h2>Misión</h2>
+                    <p><em>"Fomentar la educación y hacer el aprendizaje divertido."</em></p>
+                    <p>En <strong>Robot</strong>, creemos que aprender no debe ser aburrido. Queremos transformar la manera en que los estudiantes adquieren conocimiento mediante experiencias interactivas y participativas, donde la curiosidad, la creatividad y el juego sean el motor del aprendizaje.</p>
+                </div>
+
+                <div id="historia" class="about-block">
+                    <h2>Historia</h2>
+                    <p>El proyecto <strong>Robot</strong> nació en el año 2025, dentro del curso de
+                        <em>Desarrollo de Aplicaciones Web</em> en la <strong>Universidad Santo Toribio de Mogrovejo
+                            (USAT)</strong>.</p>
+                    <p>Fue creado como una iniciativa académica para demostrar cómo las herramientas tecnológicas pueden integrarse en el aula y potenciar la enseñanza universitaria, convirtiéndose en un ejemplo de cómo la innovación puede surgir desde las aulas.</p>
+                </div>
+
+                <div id="valores" class="about-block">
+                    <h2>Valores</h2>
+                    <ul class="values-list">
+                        <li>🎮 <strong>Aprendizaje lúdico:</strong> Creemos que el juego es una poderosa herramienta para aprender.</li>
+                        <li>💡 <strong>Innovación:</strong> Buscamos nuevas formas de enseñar y aprender mediante la tecnología.</li>
+                        <li>🤝 <strong>Colaboración:</strong> Fomentamos el trabajo conjunto entre docentes y estudiantes.</li>
+                        <li>🌍 <strong>Inclusión:</strong> Todos deben tener la oportunidad de aprender de manera accesible y divertida.</li>
+                    </ul>
+                </div>
+
+                <div id="comunidad" class="about-block">
+                    <h2>Nuestra comunidad</h2>
+                    <p>Nuestra comunidad está compuesta por docentes innovadores y estudiantes curiosos de la USAT. La plataforma fomenta la colaboración, permitiendo compartir quizzes y estrategias pedagógicas para crear un repositorio de conocimiento colectivo.</p>
+                </div>
+
+                <div id="ubicacion" class="about-block">
+                    <h2>Ubicación</h2>
+                    <p>📍 Chiclayo, Lambayeque, Perú</p>
+                    <p><strong>Universidad Santo Toribio de Mogrovejo – USAT</strong></p>
+                </div>
+
+                <div id="equipo" class="about-block">
+                    <h2>Equipo de desarrollo</h2>
+                    <p>Conoce a los integrantes del proyecto en la sección <a href="/Desarrolladores" class="link-underline">Nuestro Equipo</a>.</p>
+                </div>
+            </div>
+
+            <div class="curve">
+                <svg data-name="Layer 1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 120" preserveAspectRatio="none">
+                    <path d="M0,50 C400,150 800,0 1200,80 L1200,120 L0,120 Z" class="shape-fill"></path>
+                </svg>
+            </div>
+        </section>
+
+        <section class="about-cta-section">
+            <div class="cta-curve">
+                <svg data-name="Layer 1" xmlns="http://www.w3.org/2000/svg"
+                    viewBox="0 0 1200 120" preserveAspectRatio="none">
+                    <path
+                        d="M1200 0L0 0 0 60.16C156.35 25.72 389.34-21.28 600 15.33 810.66 51.94 1043.65 94.28 1200 60.16z"
+                        class="shape-fill"></path>
+                </svg>
+            </div>
+
+            <h2 class="cta-title">"Fomentar la educación y hacer el aprendizaje divertido."</h2>
+            <button class="cta-button" onclick="window.scrollTo({top: 0, behavior: 'smooth'})">
+                Volver arriba
+            </button>
+        </section>
+    </main>
+
+    {% endblock %}
+
+    {% block page_js %}
+<script src="{{ url_for('static', filename='js/home.js') }}"></script>{% endblock %}

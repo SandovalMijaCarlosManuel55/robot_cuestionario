@@ -1,0 +1,417 @@
+/* --- Variables y Estilos Globales --- */
+:root {
+    --color-primary: #2563eb;
+    --color-secondary: #f59e0b;
+    --color-success: #16a34a;
+    --color-waiting: #9ca3af;
+    --color-bg-light: #f9fafb;
+    --color-bg-white: #ffffff;
+    --color-border: #e5e7eb;
+    --color-text-primary: #111827;
+    --color-text-secondary: #6b7280;
+    --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
+    --radius-lg: 0.75rem;
+    --radius-xl: 1rem;
+}
+
+/* --- Contenedor Principal --- */
+.grupo-quiz-container {
+    max-width: 1200px;
+    margin: 2rem auto;
+    padding: 1.5rem;
+    display: flex;
+    flex-direction: column;
+    gap: 2rem;
+}
+
+/* --- Header del Quiz --- */
+.quiz-header {
+    display: grid;
+    grid-template-columns: 1fr 300px;
+    gap: 2rem;
+    background-color: var(--color-bg-white);
+    padding: 1.5rem;
+    border-radius: var(--radius-xl);
+    box-shadow: var(--shadow-md);
+}
+
+.group-info h1 {
+    font-size: 2rem;
+    font-weight: 800;
+    margin: 0 0 0.5rem;
+}
+
+.quiz-title {
+    font-size: 1.25rem;
+    color: var(--color-text-secondary);
+    margin: 0 0 1rem;
+}
+
+.quiz-meta {
+    display: flex;
+    gap: 1rem;
+    font-size: 0.9rem;
+    color: var(--color-text-secondary);
+}
+
+.quiz-meta .pin, .quiz-meta .questions-count {
+    background-color: var(--color-bg-light);
+    padding: 0.25rem 0.75rem;
+    border-radius: 999px;
+    border: 1px solid var(--color-border);
+}
+
+/* --- Lista de Miembros --- */
+.group-members {
+    border-left: 1px solid var(--color-border);
+    padding-left: 2rem;
+}
+
+.group-members h3 {
+    font-size: 1.1rem;
+    margin: 0 0 1rem;
+    color: var(--color-text-primary);
+}
+
+.members-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+}
+
+.member-item {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+}
+
+.member-avatar img {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    object-fit: cover;
+}
+
+.member-name {
+    flex-grow: 1;
+    font-weight: 500;
+}
+
+.status-indicator {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    transition: background-color 0.3s ease;
+}
+
+.status-indicator.waiting {
+    background-color: var(--color-waiting); /* Gris */
+}
+
+.status-indicator.ready {
+    background-color: var(--color-success); /* Verde */
+}
+
+/* Fallback styles for initial load */
+.status-indicator.offline, .status-indicator.online {
+    background-color: var(--color-waiting); /* Gris */
+}
+
+/* Animación de parpadeo para el estado "listo" */
+.status-indicator.ready {
+    animation: blink-animation 1.5s infinite;
+}
+
+/* --- Estado del Cuestionario (Lobby, Countdown, etc.) --- */
+.quiz-status {
+    background-color: var(--color-bg-white);
+    padding: 2rem;
+    border-radius: var(--radius-xl);
+    box-shadow: var(--shadow-md);
+    min-height: 300px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.status-waiting .waiting-content,
+.status-starting .starting-content {
+    text-align: center;
+    max-width: 500px;
+}
+
+.status-waiting svg {
+    color: var(--color-primary);
+    margin-bottom: 1rem;
+}
+
+.status-waiting h2, .status-starting h2 {
+    font-size: 1.75rem;
+    margin: 0 0 0.5rem;
+}
+
+.status-waiting p, .status-starting p {
+    color: var(--color-text-secondary);
+    margin-bottom: 2rem;
+}
+
+.btn-ready {
+    background-color: var(--color-primary);
+    color: white;
+    border: none;
+    padding: 0.75rem 2rem;
+    font-size: 1rem;
+    font-weight: 600;
+    border-radius: 999px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    transition: background-color 0.3s ease;
+}
+
+.btn-ready svg {
+    display: none;
+}
+
+.btn-ready.ready {
+    background-color: var(--color-success);
+}
+
+.btn-ready.ready svg {
+    display: inline;
+}
+
+.countdown {
+    font-size: 6rem;
+    font-weight: 800;
+    color: var(--color-secondary);
+    animation: countdown-pulse 1s infinite;
+}
+
+@keyframes blink-animation {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+}
+
+@keyframes countdown-pulse {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.1); }
+}
+
+/* --- Contenedor de Pregunta Activa --- */
+.question-container {
+    /* Estilos para cuando la pregunta está activa */
+}
+
+.question-card {
+    background-color: var(--color-bg-white);
+    padding: 2rem;
+    border-radius: var(--radius-xl);
+    box-shadow: var(--shadow-md);
+}
+
+.question-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 1.5rem;
+}
+
+#questionText {
+    font-size: 1.5rem;
+    font-weight: 700;
+}
+
+.question-timer {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 1.2rem;
+    font-weight: 600;
+    color: var(--color-secondary);
+}
+
+.answers-container {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 1rem;
+}
+
+.answer-option {
+    background-color: var(--color-bg-light);
+    border: 2px solid var(--color-border);
+    padding: 1.5rem;
+    border-radius: var(--radius-lg);
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.answer-option:hover {
+    border-color: var(--color-primary);
+    background-color: #eff6ff;
+}
+
+.answer-option.selected {
+    border-color: var(--color-primary);
+    background-color: #dbeafe;
+    transform: scale(1.02);
+}
+
+/* --- Responsividad --- */
+@media (max-width: 768px) {
+    .quiz-header {
+        grid-template-columns: 1fr;
+    }
+    .group-members {
+        border-left: none;
+        padding-left: 0;
+        border-top: 1px solid var(--color-border);
+        padding-top: 1.5rem;
+    }
+}
+
+@media (max-width: 600px) {
+    .answers-container {
+        grid-template-columns: 1fr;
+    }
+    .grupo-quiz-container, .quiz-header, .quiz-status, .question-card {
+        padding: 1rem;
+    }
+    .group-info h1 {
+        font-size: 1.5rem;
+    }
+    .countdown {
+        font-size: 4rem; /* Reducir tamaño del contador en móviles */
+    }
+}
+
+/* Estilos para el modal de confirmación y resultados (pueden ir aquí o en su propio archivo) */
+
+/* --- Estilos para Resultados del Grupo --- */
+.results-container {
+    background-color: var(--color-bg-white);
+    padding: 2rem;
+    border-radius: var(--radius-xl);
+    box-shadow: var(--shadow-md);
+    text-align: center;
+}
+
+.results-header h2 {
+    font-size: 2rem;
+    font-weight: 800;
+    margin: 0 0 0.5rem;
+}
+
+.results-header p {
+    color: var(--color-text-secondary);
+    font-size: 1.1rem;
+    margin-bottom: 2rem;
+}
+
+.leaderboard {
+    max-width: 600px;
+    margin: 0 auto;
+    text-align: left;
+}
+
+.result-item {
+    display: grid;
+    grid-template-columns: 50px 1fr 100px;
+    align-items: center;
+    gap: 1rem;
+    padding: 0.75rem 1rem;
+    border-bottom: 1px solid var(--color-border);
+    transition: background-color 0.2s;
+}
+
+.result-item:last-child {
+    border-bottom: none;
+}
+
+.result-item:hover {
+    background-color: var(--color-bg-light);
+}
+
+.result-rank {
+    font-size: 1.2rem;
+    font-weight: 700;
+    text-align: center;
+}
+
+.result-user {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+}
+
+.user-avatar img {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+}
+
+.user-name {
+    font-weight: 500;
+}
+
+.result-score {
+    font-size: 1.1rem;
+    font-weight: 600;
+    text-align: right;
+}
+.result-score small {
+    display: block;
+    font-size: 0.8rem;
+    font-weight: 400;
+    color: var(--color-text-secondary);
+}
+
+/* Estilos para el Top 3 */
+.result-item.rank-1 {
+    background-color: #fef9c3; /* yellow-100 */
+    border-left: 4px solid #f59e0b; /* amber-500 */
+}
+.result-item.rank-1 .result-rank {
+    color: #f59e0b;
+}
+
+.result-item.rank-2,
+.result-item.rank-3 {
+    background-color: #f0f0f0; /* gray-100 */
+    border-left: 4px solid #9ca3af; /* gray-400 */
+}
+.result-item.rank-2 .result-rank,
+.result-item.rank-3 .result-rank {
+    color: #6b7280; /* gray-500 */
+}
+
+.results-actions {
+    margin-top: 2rem;
+    display: flex;
+    justify-content: center;
+    gap: 1rem;
+}
+
+.results-actions .btn-primary,
+.results-actions .btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.75rem 1.5rem;
+    border-radius: 999px;
+    font-weight: 600;
+    border: 1px solid transparent;
+    cursor: pointer;
+}
+
+.results-actions .btn-primary {
+    background-color: var(--color-primary);
+    color: white;
+}
+
+.results-actions .btn-secondary {
+    background-color: var(--color-bg-light);
+    color: var(--color-text-primary);
+    border-color: var(--color-border);
+}
